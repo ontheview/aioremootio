@@ -55,6 +55,7 @@ from .enums import State, FrameType, ActionType, EventType, ErrorCode, ErrorType
 from .constants import \
     MESSAGE_HANDLER_HEARTBEAT, \
     PING_SENDER_HEARTBEAT, \
+    WEBSOCKET_HEARTBEAT, \
     CONNECTION_OPTION_KEY_HOST, \
     CONNECTION_OPTION_KEY_API_AUTH_KEY, \
     CONNECTION_OPTION_KEY_API_SECRET_KEY, \
@@ -408,7 +409,8 @@ class RemootioClient(AsyncClass):
                             self.__logger.info("Establishing websocket connection to the device...")
                             try:
                                 self.__ws = await self.__client_session.ws_connect(
-                                    f"ws://{self.__connection_options.host}:8080/")
+                                    f"ws://{self.__connection_options.host}:8080/",
+                                    heartbeat=WEBSOCKET_HEARTBEAT)
                                 self.__logger.info("Websocket connection to the device has been established successfully.")
                             except BaseException as ex:
                                 self.__ws = None
@@ -885,7 +887,7 @@ class RemootioClient(AsyncClass):
             await self.__disconnect()
         elif frame.error_type == ErrorType.AUTHENTICATION_TIMEOUT:
             await self.__disconnect()
-        elif frame.error_type == ErrorType.AUTHENTICATION_TIMEOUT:
+        elif frame.error_type == ErrorType.AUTHENTICATION_ERROR:
             await self.__disconnect()
         elif frame.error_type == ErrorType.ALREADY_AUTHENTICATED:
             self.__authenticated = True
