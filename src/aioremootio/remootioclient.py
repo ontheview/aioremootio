@@ -17,6 +17,7 @@ import asyncio
 import aiohttp
 import logging
 import json
+import time
 from typing import Optional, NoReturn, Union, List
 from async_class import AsyncClass, TaskStore
 from aiohttp import ClientWebSocketResponse, WSMsgType
@@ -55,6 +56,7 @@ from .enums import State, FrameType, ActionType, EventType, ErrorCode, ErrorType
 from .constants import \
     MESSAGE_HANDLER_HEARTBEAT, \
     PING_SENDER_HEARTBEAT, \
+    PONG_STALE_AFTER, \
     CONNECTION_OPTION_KEY_HOST, \
     CONNECTION_OPTION_KEY_API_AUTH_KEY, \
     CONNECTION_OPTION_KEY_API_SECRET_KEY, \
@@ -93,6 +95,7 @@ class RemootioClient(AsyncClass):
     __last_action_id: Optional[int]
     __authenticating: bool
     __authenticated: bool
+    __last_pong_at: Optional[float]
     __saying_hello: bool
     __said_hello: bool
     __device_answered_to_hello: bool
@@ -222,6 +225,7 @@ class RemootioClient(AsyncClass):
         self.__last_action_id = None
         self.__authenticating = False
         self.__authenticated = False
+        self.__last_pong_at = None
         self.__saying_hello = False
         self.__said_hello = False
         self.__device_answered_to_hello = False
@@ -486,6 +490,7 @@ class RemootioClient(AsyncClass):
                 raise RemootioClientError(self, "Received frame isn't the expected.")
 
             self.__authenticated = True
+            self.__last_pong_at = time.monotonic()
         except RemootioClientAuthenticationError as ex:
             self.__logger.exception(ex.message)
             self.__session_key = None
@@ -547,6 +552,10 @@ class RemootioClient(AsyncClass):
                     self.__last_action_id = None
                     self.__said_hello = False
                     self.__authenticated = False
+                    # Cleared so a connection which reconnects but fails to
+                    # authenticate cannot inherit a stale clock and disconnect
+                    # itself on every pass. A fresh session sets it again.
+                    self.__last_pong_at = None
                     self.__ws = None
 
                     if not self.connected:
@@ -704,6 +713,28 @@ class RemootioClient(AsyncClass):
 
         return result
 
+    def __pong_is_stale(self) -> bool:
+        """True when the device has stopped answering this client's PINGs.
+
+        The device replies to the application-level PingFrame with a PONG, but
+        nothing recorded that it arrived, so a connection which had stopped
+        carrying traffic still looked alive. Nothing else notices: aiohttp is
+        given no WebSocket-level heartbeat, because this device does not answer
+        those, and a write into a half-dead TCP socket succeeds locally. A
+        command sent in that window is accepted and silently lost.
+
+        The threshold sits a send interval and a half out, which is slack for
+        latency rather than for loss: this runs over TCP, so a lost segment is
+        retransmitted and the PONG arrives late rather than not at all. What has
+        to be absorbed is retransmission backoff on a poor link, head-of-line
+        blocking behind it, and an event loop that read the frame seconds after
+        it landed in the socket buffer.
+        """
+        if self.__last_pong_at is None:
+            return False
+
+        return (time.monotonic() - self.__last_pong_at) > PONG_STALE_AFTER
+
     async def __send_pings(self) -> NoReturn:
         try:
             while True:
@@ -720,6 +751,14 @@ class RemootioClient(AsyncClass):
                         continue
 
                     if self.__is_ws_connected(ws):
+                        if self.__pong_is_stale():
+                            self.__logger.warning(
+                                "The device has not answered a PING for %s seconds. The connection is "
+                                "assumed to be dead and will be closed now.", PONG_STALE_AFTER)
+                            await self.__disconnect()
+                            await asyncio.sleep(PING_SENDER_HEARTBEAT)
+                            continue
+
                         try:
                             await self.__send_frame(PingFrame(), ws)
                         except BaseException:
@@ -772,7 +811,7 @@ class RemootioClient(AsyncClass):
                                     elif frame_type == FrameType.ERROR:
                                         await self.__handle_error_frame(ErrorFrame(json=msg_json))
                                     elif frame_type == FrameType.PONG:
-                                        pass
+                                        self.__last_pong_at = time.monotonic()
                                     elif frame_type == FrameType.SERVER_HELLO:
                                         await self.__handle_server_hello_frame(ServerHelloFrame(msg_json))
                                     elif frame_type == FrameType.ENCRYPTED:
