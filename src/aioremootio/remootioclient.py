@@ -1498,10 +1498,50 @@ class RemootioClient(AsyncClass):
                 "The device has refused the action. ActionType [%s] ErrorCode [%s]" %
                 (action_type, frame.error_code))
 
-        if not frame.relay_triggered:
-            raise RemootioClientActionFailedError(
-                self,
-                "The device has accepted the action but hasn't triggered its relay. ActionType [%s]" % action_type)
+        if frame.relay_triggered:
+            return
+
+        # An untriggered relay is a failure unless the device had nothing to do. OPEN and
+        # CLOSE are state-conditional by protocol, not toggles: the websocket API v2
+        # specification says OPEN "will trigger Remootio's control output only if the
+        # gate or garage door status is closed", and that at an open gate "the response
+        # would contain success:true and relayTriggered:false".
+        #
+        # That case is not a curiosity here. Each gate at this park has an exit sensor
+        # that opens it with no command at all, and roughly half of all openings are
+        # those — so a car leaving as somebody arrives is an ordinary afternoon, and
+        # calling it a fault would report a failure at a gate standing wide open.
+        #
+        # It is also why a press at an open gate cannot close it on the arriving driver.
+        # Only TRIGGER is unconditional, which is why it gets no excuse below.
+        #
+        # The one place the acknowledgement's `state` is worth reading, and it does not
+        # contradict the warning above it. That warning is about using `state` to decide
+        # whether the action *happened* — it cannot, because it is the state from before
+        # the action. Here it answers the only question it can: whether the action was
+        # necessary at all.
+        #
+        # Matched against `open` and `closed` alone, because those are the only values
+        # the specification puts in an ActionResponse (with `no sensor`). OPENING and
+        # CLOSING are this library's own inferences, applied after the fact in
+        # __handle_action_response_frame, and never arrive from the device — so widening
+        # these tests to include them would be adding branches nothing can reach.
+        if action_type is ActionType.OPEN and frame.state is State.OPEN:
+            self.__logger.info(
+                "The device had nothing to do because the gate or garage door is already open. "
+                "ActionType [%s] State [%s]" % (action_type, frame.state))
+            return
+
+        if action_type is ActionType.CLOSE and frame.state is State.CLOSED:
+            self.__logger.info(
+                "The device had nothing to do because the gate or garage door is already closed. "
+                "ActionType [%s] State [%s]" % (action_type, frame.state))
+            return
+
+        raise RemootioClientActionFailedError(
+            self,
+            "The device has accepted the action but hasn't triggered its relay, and the gate or garage door "
+            "wasn't already where it was asked to go. ActionType [%s] State [%s]" % (action_type, frame.state))
 
     async def trigger(self) -> NoReturn:
         """
