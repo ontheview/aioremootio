@@ -18,7 +18,7 @@ import aiohttp
 import logging
 import json
 import time
-from typing import Optional, NoReturn, Union, List, Dict
+from typing import Optional, NoReturn, Union, List, Dict, Tuple
 from async_class import AsyncClass, TaskStore
 from aiohttp import ClientWebSocketResponse, WSMsgType
 from base64 import b64encode, b64decode
@@ -96,7 +96,7 @@ class RemootioClient(AsyncClass):
     __state: State
     __updating_last_action_id_lock: asyncio.Lock
     __last_action_id: Optional[int]
-    __pending_actions: Dict[int, asyncio.Future]
+    __pending_actions: Dict[int, Tuple[ActionType, asyncio.Future]]
     __authenticating: bool
     __authenticated: bool
     __last_pong_at: Optional[float]
@@ -1344,7 +1344,7 @@ class RemootioClient(AsyncClass):
         # message-receiving task, which is free to run the moment this coroutine next
         # awaits — and the first thing it awaits is the send itself.
         acknowledgement: asyncio.Future = asyncio.get_running_loop().create_future()
-        self.__pending_actions[action_id] = acknowledgement
+        self.__pending_actions[action_id] = (action_type, acknowledgement)
 
         try:
             await self.__encrypt_and_send_frame(frame)
@@ -1372,14 +1372,65 @@ class RemootioClient(AsyncClass):
         sensor that opens it with no command at all — around half of all openings here.
         An unmatched acknowledgement is traffic we did not ask for, not an error.
 
-        Matched strictly on the action id, so one caller's answer can never satisfy
-        another's. The id is the device's own echo of the request: ActionResponseFrame
-        reads it from ``json["response"]["id"]``.
+        Matched on the action id, which the device echoes from the request: the
+        specification says "the field id is the same as the id sent with the action
+        above", and ActionResponseFrame reads it from ``json["response"]["id"]``.
         """
-        acknowledgement: Optional[asyncio.Future] = self.__pending_actions.pop(frame.action_id, None)
+        pending: Optional[Tuple[ActionType, asyncio.Future]] = self.__pending_actions.pop(frame.action_id, None)
 
-        if acknowledgement is not None and not acknowledgement.done():
-            acknowledgement.set_result(frame)
+        if pending is None:
+            pending = self.__adopt_unmatched_acknowledgement(frame)
+
+        if pending is not None and not pending[1].done():
+            pending[1].set_result(frame)
+
+    def __adopt_unmatched_acknowledgement(
+            self, frame: ActionResponseFrame) -> Optional[Tuple[ActionType, asyncio.Future]]:
+        """
+        Last resort for an acknowledgement whose id matches nothing we are waiting for.
+
+        The specification contradicts itself about this id. It states that the response
+        carries "the same id as the id sent with the action above", and then its own
+        worked example sends a QUERY with id 808411243 and shows the response coming back
+        as 808411244. Both readings are documented, and only one of them can be true of
+        any given firmware.
+
+        The evidence says echo. This library advances its counter by one per send and
+        jumps it forward to any larger id the device reports, so an off-by-one device
+        would make the observed ids climb by two per action; on the park's own gate they
+        climb by one. The specification also says a session is closed if an action id is
+        not an increment of the previous one, which an off-by-one device would trigger on
+        every action, and these gates do not drop their sessions.
+
+        So this should never run. It exists anyway because the cost of being wrong is not
+        symmetric: strict matching on a device that numbers differently would time out
+        every open and leave the gate unopenable from Home Assistant, while adopting the
+        answer costs a warning in the log. Only ever with exactly one candidate of the
+        same action type outstanding — with two in flight there is no way to tell whose
+        answer this is, and guessing would be worse than waiting.
+        """
+        candidates = [
+            (action_id, pending) for action_id, pending in self.__pending_actions.items()
+            if pending[0] == frame.action_type and not pending[1].done()
+        ]
+
+        if len(candidates) != 1:
+            # Overwhelmingly the normal case: nothing is waiting. The gate is also
+            # operated from the Remootio app, by SMS, by a physical remote and by an exit
+            # sensor that commands nothing at all, and every one of those makes traffic
+            # we did not ask for.
+            return None
+
+        action_id, pending = candidates[0]
+
+        self.__logger.warning(
+            "The device acknowledged an action with an id we didn't send. Treating it as the answer to the only "
+            "%s action outstanding, because it is the only one it can be. Sent [%s] Received [%s]" %
+            (frame.action_type, action_id, frame.action_id))
+
+        del self.__pending_actions[action_id]
+
+        return pending
 
     def __fail_pending_actions(self, message: str) -> None:
         """
@@ -1390,13 +1441,13 @@ class RemootioClient(AsyncClass):
         already known to be gone — which is exactly the wait this change exists to
         shorten. A closed connection is a verdict, so deliver it immediately.
         """
-        pending: Dict[int, asyncio.Future] = self.__pending_actions
+        pending: Dict[int, Tuple[ActionType, asyncio.Future]] = self.__pending_actions
         self.__pending_actions = {}
 
-        for action_id, acknowledgement in pending.items():
+        for action_id, (action_type, acknowledgement) in pending.items():
             if not acknowledgement.done():
                 acknowledgement.set_exception(RemootioClientActionTimeoutError(
-                    self, "%s ActionId [%s]" % (message, action_id)))
+                    self, "%s ActionId [%s] ActionType [%s]" % (message, action_id, action_type)))
 
     # ----------------------------------------
     # Public accessible methods and properties

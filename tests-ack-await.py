@@ -123,14 +123,35 @@ async def main():
         check("it waited the timeout, roughly", 0.9 < waited < 1.6, "waited %.2fs" % waited)
     check("the pending entry is cleaned up on timeout", c._RemootioClient__pending_actions == {})
 
-    # --- 3. an ack for somebody else's action must not satisfy ours ----------------
+    # --- 3. an id we never sent, with one open outstanding -------------------------
+    # The spec contradicts itself on whether the response echoes the request id, so a
+    # firmware that numbers differently must not leave the gate unopenable. With a
+    # single candidate of the same type there is only one thing it can be.
     c = FakeClient()
-    c.answer_with = lambda aid: ack(aid + 7)  # wrong id on purpose
+    c.answer_with = lambda aid: ack(aid + 1)  # the spec's own example, off by one
+    frame = await c._RemootioClient__trigger(ActionType.OPEN, await_ack=True)
+    check("an off-by-one ack is adopted when only one open is outstanding", frame is not None)
+    check("adoption clears the pending entry", c._RemootioClient__pending_actions == {})
+
+    # --- 3b. ...but never when it is ambiguous -------------------------------------
+    c = FakeClient()
+    c.answer_with = None
+    first = asyncio.get_running_loop().create_future()
+    c._RemootioClient__pending_actions[999] = (ActionType.OPEN, first)   # a second open in flight
     try:
         await c._RemootioClient__trigger(ActionType.OPEN, await_ack=True)
-        check("a mismatched action id does not confirm", False, "it confirmed")
+        check("two opens in flight are never guessed between", False, "it confirmed")
     except RemootioClientActionTimeoutError:
-        check("a mismatched action id does not confirm", True)
+        check("two opens in flight are never guessed between", True)
+
+    # --- 3c. an ack of a different type is not adopted -----------------------------
+    c = FakeClient()
+    c.answer_with = lambda aid: ack(aid + 1, action_type=ActionType.CLOSE)
+    try:
+        await c._RemootioClient__trigger(ActionType.OPEN, await_ack=True)
+        check("an ack for a different action type is ignored", False, "it confirmed")
+    except RemootioClientActionTimeoutError:
+        check("an ack for a different action type is ignored", True)
 
     # --- 4. fire-and-forget still works, for QUERY --------------------------------
     c = FakeClient()
