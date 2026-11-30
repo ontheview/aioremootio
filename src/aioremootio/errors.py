@@ -84,6 +84,37 @@ class RemootioClientUnsupportedOperationError(RemootioClientError):
         super().__init__(device, message)
 
 
+class RemootioClientActionTimeoutError(RemootioClientError):
+    """
+    The action was sent and the device never acknowledged it.
+
+    Raised rather than returned because the caller is almost always Home Assistant's
+    cover entity, whose `async_open_cover` has no return value: an exception is the only
+    channel it has, and letting it propagate is what turns a silent failure into a
+    non-2xx on the service call that asked for it.
+
+    This is emphatically not proof that the gate did not open. The frame may be sitting
+    in a kernel retransmit queue on a half-dead socket and arrive minutes later, and the
+    device may have acted while the acknowledgement was lost on the way back. It means
+    only that nothing confirmed it in time, which is the most that can honestly be said.
+    """
+
+    def __init__(self, device: 'RemootioClient', message: str) -> NoReturn:
+        super().__init__(device, message)
+
+
+class RemootioClientActionFailedError(RemootioClientError):
+    """
+    The device acknowledged the action and told us it did not carry it out.
+
+    Distinct from a timeout because this one *is* proof. The device answered, in time,
+    with either `success: false` or a relay that was never triggered.
+    """
+
+    def __init__(self, device: 'RemootioClient', message: str) -> NoReturn:
+        super().__init__(device, message)
+
+
 class RemootioClientInvalidConfigurationError(RemootioClientError):
     def __init__(self, device: 'RemootioClient', details: Invalid) -> NoReturn:
         super().__init__(device, "Configuration appears to be invalid.")

@@ -18,7 +18,7 @@ import aiohttp
 import logging
 import json
 import time
-from typing import Optional, NoReturn, Union, List
+from typing import Optional, NoReturn, Union, List, Dict
 from async_class import AsyncClass, TaskStore
 from aiohttp import ClientWebSocketResponse, WSMsgType
 from base64 import b64encode, b64decode
@@ -37,7 +37,9 @@ from .errors import \
     RemootioClientDecryptionError, \
     RemootioClientEncryptionError, \
     RemootioClientUnsupportedOperationError, \
-    RemootioClientInvalidConfigurationError
+    RemootioClientInvalidConfigurationError, \
+    RemootioClientActionTimeoutError, \
+    RemootioClientActionFailedError
 from .models import ConnectionOptions, LoggerConfiguration, Event, StateChange
 from .frames import \
     ActionRequestFrame, \
@@ -57,6 +59,7 @@ from .constants import \
     MESSAGE_HANDLER_HEARTBEAT, \
     PING_SENDER_HEARTBEAT, \
     PONG_STALE_AFTER, \
+    ACTION_ACK_TIMEOUT, \
     CONNECTION_OPTION_KEY_HOST, \
     CONNECTION_OPTION_KEY_API_AUTH_KEY, \
     CONNECTION_OPTION_KEY_API_SECRET_KEY, \
@@ -93,6 +96,7 @@ class RemootioClient(AsyncClass):
     __state: State
     __updating_last_action_id_lock: asyncio.Lock
     __last_action_id: Optional[int]
+    __pending_actions: Dict[int, asyncio.Future]
     __authenticating: bool
     __authenticated: bool
     __last_pong_at: Optional[float]
@@ -223,6 +227,7 @@ class RemootioClient(AsyncClass):
         self.__state = State.UNKNOWN
         self.__updating_last_action_id_lock = asyncio.Lock()
         self.__last_action_id = None
+        self.__pending_actions = {}
         self.__authenticating = False
         self.__authenticated = False
         self.__last_pong_at = None
@@ -557,6 +562,12 @@ class RemootioClient(AsyncClass):
                     # itself on every pass. A fresh session sets it again.
                     self.__last_pong_at = None
                     self.__ws = None
+
+                    # Anything still waiting for an acknowledgement is waiting on a
+                    # socket that no longer exists. Tell it now rather than letting it
+                    # sit out the full timeout.
+                    self.__fail_pending_actions(
+                        "The connection to the device was closed before it acknowledged the action.")
 
                     if not self.connected:
                         await self.__invoke_event_listeners(Event(EventSource.CLIENT, EventType.DISCONNECTED, None))
@@ -990,6 +1001,12 @@ class RemootioClient(AsyncClass):
                 "ActionId [%s] State [%s] RelayTriggered [%s]" %
                 (frame.action_id, frame.state, frame.relay_triggered))
 
+        # Last, deliberately. By the time the caller of trigger_open() is resumed the
+        # state changes above have already been applied, so a cover entity that reads
+        # the client's state immediately after the call sees OPENING rather than the
+        # state the gate was in before it asked.
+        self.__acknowledge_action(frame)
+
     async def __handle_event_frame(self, frame: EventFrame) -> NoReturn:
         self.__logger.debug("Handling received EventFrame... EventType [%s]" % frame.event_type)
 
@@ -1281,7 +1298,32 @@ class RemootioClient(AsyncClass):
                                 "Waiting until the progress is done.")
             await asyncio.sleep(UPDATING_LAST_ACTION_ID_LOCK_DELAY)
 
-    async def __trigger(self, action_type: ActionType) -> NoReturn:
+    async def __trigger(self, action_type: ActionType, await_ack: bool = False) -> Optional[ActionResponseFrame]:
+        """
+        Sends an action to the device, and with ``await_ack`` waits to be told it landed.
+
+        Sending alone proves nothing. ``ws.send_json`` hands bytes to the kernel and
+        returns; on a websocket whose peer has disappeared without a FIN or an RST the
+        socket stays ``established``, the write succeeds into the send buffer, and the
+        kernel retransmits with backoff for roughly fifteen minutes. The frame is not
+        lost, it is parked — and if the link comes back inside that window the gate opens
+        late, to nobody. That is what happened to a visitor at this park on 29 November
+        2026: she was told the gate was opening at 17:57:59 and the device's own activity
+        log has no entry between 17:45:31 and 18:02:58.
+
+        The device answers every ActionRequest with an ActionResponse carrying the same
+        id, so the acknowledgement is available; nothing was waiting for it. With
+        ``await_ack`` this blocks until it arrives, the connection drops, or
+        ``ACTION_ACK_TIMEOUT`` passes.
+
+        Opt-in rather than always-on. ``QUERY`` goes down this same path from
+        ``trigger_state_update()``, which is called during setup and refresh, and making
+        a routine state read start raising on a slow link would take the integration down
+        over something nobody is waiting for.
+
+        :raises ``aioremootio.errors.RemootioClientActionTimeoutError`` if ``await_ack``
+                and no acknowledgement arrives in time
+        """
         if await self.__wait_for_terminating():
             raise RemootioClientError(
                 self, "Unable to send frame because this client is already terminated. ActionType [%s]" % action_type)
@@ -1294,7 +1336,67 @@ class RemootioClient(AsyncClass):
         action_id: int = await self.__calculate_next_action_id()
         frame: ActionRequestFrame = ActionRequestFrame(action_id, action_type)
 
-        await self.__encrypt_and_send_frame(frame)
+        if not await_ack:
+            await self.__encrypt_and_send_frame(frame)
+            return None
+
+        # Registered before the send, not after. The acknowledgement is resolved on the
+        # message-receiving task, which is free to run the moment this coroutine next
+        # awaits — and the first thing it awaits is the send itself.
+        acknowledgement: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.__pending_actions[action_id] = acknowledgement
+
+        try:
+            await self.__encrypt_and_send_frame(frame)
+
+            self.__logger.debug(
+                "Waiting for the device to acknowledge the action... ActionId [%s] ActionType [%s]" %
+                (action_id, action_type))
+
+            return await asyncio.wait_for(acknowledgement, ACTION_ACK_TIMEOUT)
+        except asyncio.TimeoutError as ex:
+            raise RemootioClientActionTimeoutError(
+                self,
+                "The device hasn't acknowledged the action within %s seconds. ActionId [%s] ActionType [%s]" %
+                (ACTION_ACK_TIMEOUT, action_id, action_type)
+            ) from ex
+        finally:
+            self.__pending_actions.pop(action_id, None)
+
+    def __acknowledge_action(self, frame: ActionResponseFrame) -> None:
+        """
+        Hands a received acknowledgement to whoever is waiting for it, if anyone is.
+
+        Most of these have no waiter and that is entirely normal: this gate is also
+        operated from the Remootio app, by SMS, by a physical remote and by an exit
+        sensor that opens it with no command at all — around half of all openings here.
+        An unmatched acknowledgement is traffic we did not ask for, not an error.
+
+        Matched strictly on the action id, so one caller's answer can never satisfy
+        another's. The id is the device's own echo of the request: ActionResponseFrame
+        reads it from ``json["response"]["id"]``.
+        """
+        acknowledgement: Optional[asyncio.Future] = self.__pending_actions.pop(frame.action_id, None)
+
+        if acknowledgement is not None and not acknowledgement.done():
+            acknowledgement.set_result(frame)
+
+    def __fail_pending_actions(self, message: str) -> None:
+        """
+        Gives up on every unacknowledged action at once, with a reason.
+
+        Called when the connection goes away. Without it the waiter learns nothing until
+        ``ACTION_ACK_TIMEOUT`` expires, and those seconds are spent on a socket that is
+        already known to be gone — which is exactly the wait this change exists to
+        shorten. A closed connection is a verdict, so deliver it immediately.
+        """
+        pending: Dict[int, asyncio.Future] = self.__pending_actions
+        self.__pending_actions = {}
+
+        for action_id, acknowledgement in pending.items():
+            if not acknowledgement.done():
+                acknowledgement.set_exception(RemootioClientActionTimeoutError(
+                    self, "%s ActionId [%s]" % (message, action_id)))
 
     # ----------------------------------------
     # Public accessible methods and properties
@@ -1374,6 +1476,33 @@ class RemootioClient(AsyncClass):
 
         return not self.connected
 
+    def __verify_relay_triggered(self, frame: ActionResponseFrame, action_type: ActionType) -> None:
+        """
+        Turns the device's acknowledgement into either silence or an exception.
+
+        **Tests ``relay_triggered``, never ``state``.** The ``state`` in an
+        acknowledgement is the state the gate was in *before* the action — ``CLOSED`` on
+        a successful open, ``OPEN`` on a successful close — so reading it as the outcome
+        inverts the answer and reports every working gate as broken. ``relay_triggered``
+        is the device saying it energised the control output, which is the one fact here
+        that is about what the hardware did.
+
+        ``success`` on its own is not enough either. The device distinguishes "I
+        understood you" from "I acted", and a response can carry ``success: true`` with
+        the relay untouched; the library already logs that case as "has taken an action
+        but the relay wasn't triggered" and then carried on as though it had worked.
+        """
+        if not frame.success:
+            raise RemootioClientActionFailedError(
+                self,
+                "The device has refused the action. ActionType [%s] ErrorCode [%s]" %
+                (action_type, frame.error_code))
+
+        if not frame.relay_triggered:
+            raise RemootioClientActionFailedError(
+                self,
+                "The device has accepted the action but hasn't triggered its relay. ActionType [%s]" % action_type)
+
     async def trigger(self) -> NoReturn:
         """
         Sends an ``TRIGGER`` action to the device to trigger the control output of it and thus operate the
@@ -1383,7 +1512,8 @@ class RemootioClient(AsyncClass):
         """
         self.__logger.info("Triggering the device to open/close the gate or garage door...")
 
-        await self.__trigger(ActionType.TRIGGER)
+        self.__verify_relay_triggered(
+            await self.__trigger(ActionType.TRIGGER, await_ack=True), ActionType.TRIGGER)
 
     async def trigger_open(self) -> NoReturn:
         """
@@ -1391,6 +1521,8 @@ class RemootioClient(AsyncClass):
         garage door if it was closed.
         :raises ``aioremootio.errors.RemootioClientUnsupportedOperationError`` if the last known state of the device is
                 ``aioremootio.enums.State.NO_SENSOR_INSTALLED``
+        :raises ``aioremootio.errors.RemootioClientActionFailedError`` if the device says it did not open the gate
+        :raises ``aioremootio.errors.RemootioClientActionTimeoutError`` if the device never says either way
         """
         self.__logger.info("Triggering the device to open the gate or garage door...")
 
@@ -1398,7 +1530,8 @@ class RemootioClient(AsyncClass):
             raise RemootioClientUnsupportedOperationError(
                 self, "OPEN action can't be send to the device because it hasn't a sensor installed.")
 
-        await self.__trigger(ActionType.OPEN)
+        self.__verify_relay_triggered(
+            await self.__trigger(ActionType.OPEN, await_ack=True), ActionType.OPEN)
 
     async def trigger_close(self) -> NoReturn:
         """
@@ -1406,6 +1539,8 @@ class RemootioClient(AsyncClass):
         garage door if it was open.
         :raises ``aioremootio.errors.RemootioClientUnsupportedOperationError`` if the last known state of the device is
                ``aioremootio.enums.State.NO_SENSOR_INSTALLED``
+        :raises ``aioremootio.errors.RemootioClientActionFailedError`` if the device says it did not close the gate
+        :raises ``aioremootio.errors.RemootioClientActionTimeoutError`` if the device never says either way
         """
         self.__logger.info("Triggering the device to close the gate or garage door...")
 
@@ -1413,7 +1548,8 @@ class RemootioClient(AsyncClass):
             raise RemootioClientUnsupportedOperationError(
                 self, "CLOSE action can't be send to the device because it hasn't a sensor installed.")
 
-        await self.__trigger(ActionType.CLOSE)
+        self.__verify_relay_triggered(
+            await self.__trigger(ActionType.CLOSE, await_ack=True), ActionType.CLOSE)
 
     async def trigger_state_update(self) -> NoReturn:
         """

@@ -58,6 +58,22 @@ CONNECTION_OPTION_DEFAULT_VALUE_CONNECT_AUTOMATICALLY = True
 MESSAGE_HANDLER_HEARTBEAT = 5
 PING_SENDER_HEARTBEAT = 60
 PONG_STALE_AFTER = 90
+# How long to wait for the device to acknowledge an action before giving up on it.
+#
+# The device answers an ActionRequest with an ActionResponse carrying the same id, and
+# that answer is the only thing that proves the relay fired. Without waiting for it,
+# `trigger_open()` returns as soon as the bytes have been handed to the kernel — which
+# on a websocket whose peer has vanished with no FIN and no RST succeeds for about
+# fifteen minutes while the frame sits in a retransmit queue.
+#
+# Eight seconds, bounded at both ends. The floor is the measured healthy round trip:
+# six real opens on this gate took 1.02-1.23 seconds, and the degraded-link case that
+# prompted all of this took 16.7. Eight is well clear of the first and deliberately
+# short of the second, because a caller standing at a gate needs an answer more than it
+# needs a late yes. The ceiling is the caller's own patience: Home Assistant's REST API
+# calls services with blocking=True, so this timeout is inside somebody's HTTP request,
+# and the client at the far end of that request gives up at ten.
+ACTION_ACK_TIMEOUT = 8
 WAITING_DELAY = 1
 WAITING_FOR_SAID_HELLO_DELAY = WAITING_DELAY
 WAITING_FOR_DEVICE_ANSWERED_TO_HELLO_DELAY = WAITING_DELAY
